@@ -22,6 +22,7 @@
 #ifndef AVCODEC_CAVS_H
 #define AVCODEC_CAVS_H
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -38,6 +39,8 @@
 #include "h264chroma.h"
 #include "get_bits.h"
 #include "videodsp.h"
+#include "progressframe.h"
+#include "libavutil/refstruct.h"
 
 #define SLICE_MAX_START_CODE    0x000001af
 #define EXT_START_CODE          0x000001b5
@@ -149,8 +152,19 @@ struct dec_2dvlc {
   int8_t max_run;
 };
 
+/* The metadata belongs to a picture, not to the worker decoding it. */
+typedef struct AVSPictureData {
+    atomic_int error;
+    int pic_structure, top_field_first;
+    cavs_vector mv[]; /* 4 per MB, followed by one uint8_t MB type per MB */
+} AVSPictureData;
+
 typedef struct AVSFrame {
-    AVFrame *f;
+    union {
+        AVFrame *f;
+        ProgressFrame pf;
+    };
+    AVSPictureData *data;
     int poc;
 } AVSFrame;
 
@@ -162,13 +176,18 @@ typedef struct AVSContext {
     CAVSDSPContext  cdsp;
     GetBitContext gb;
     AVSFrame cur;     ///< currently decoded frame
-    AVSFrame DPB[2];  ///< reference frames
+    AVSFrame DPB[2];  ///< reference frames for this picture
+    AVSFrame next_dpb[2]; ///< immutable after finish_setup, for the next worker
+    int decode_error;
+    int awaited_row[2]; ///< worker-local high-water mark for each DPB entry
+    unsigned used_dpb; ///< only references actually read can propagate errors
     /**
      * The reference of every reference index, clause 9.4.5: a frame, or the
      * field of one starting at parity; both lists share the array.
      */
     struct {
         AVFrame *f;   ///< frame the reference belongs to
+        AVSFrame *frame; ///< progress and picture-owned metadata
         int parity;   ///< first line of the reference field inside it
     } ref[4];
     int ref_base[2]; ///< first entry of the forward and the backward list
@@ -352,5 +371,8 @@ int ff_cavs_init_pic(AVSContext *h);
 int ff_cavs_init_top_lines(AVSContext *h);
 int ff_cavs_init(AVCodecContext *avctx);
 int ff_cavs_end (AVCodecContext *avctx);
+int ff_cavs_await_progress(AVSContext *h, const AVSFrame *f, int row);
+void ff_cavs_frame_unref(AVSFrame *f);
+void ff_cavs_frame_replace(AVSFrame *dst, const AVSFrame *src);
 
 #endif /* AVCODEC_CAVS_H */

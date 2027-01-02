@@ -322,15 +322,66 @@ void ff_cavs_modify_mb_i(AVSContext *h, int *pred_mode_uv)
  *
  ****************************************************************************/
 
+
+int ff_cavs_await_progress(AVSContext *h, const AVSFrame *f, int row)
+{
+    int ret;
+    /* I/P second fields use their own, already completed first field. */
+    if (!f->f || f->f == h->cur.f)
+        return 0;
+    const int index = f == &h->DPB[0] ? 0 : 1;
+    h->used_dpb |= 1U << index;
+    /* Published pixels cannot change. Repeated partitions and direct MBs
+     * need no further atomic progress load for a row already acquired.
+     * A failure arriving later is still checked at picture completion. */
+    if (row <= h->awaited_row[index])
+        return h->decode_error;
+    ff_progress_frame_await(&f->pf, row);
+    h->awaited_row[index] = row;
+    ret = atomic_load_explicit(&f->data->error, memory_order_acquire);
+    if (ret < 0)
+        h->decode_error = ret;
+    return ret;
+}
+
+/* Translate a physical luma line into the reference's coding-row order.
+ * Mixed frame/field references need the reference's own structure/parity. */
+static int reference_row(const AVSContext *h, const AVSFrame *f, int line)
+{
+    if (f->data->pic_structure)
+        return line >> 4;
+    return (((line & 1) ^ !f->data->top_field_first) * h->mb_height / 2) +
+           (line >> 5);
+}
+
+static int await_reference(AVSContext *h, int index, int my)
+{
+    const AVSFrame *f = h->ref[index].frame;
+    const int step = 1 << !h->pic_structure;
+    const int height = 16 * h->mb_height / step;
+    int line, row;
+
+    if (!f->f || f->f == h->cur.f)
+        return 0;
+    /* Even an 8x8 edge path copies 21 luma / 9 chroma rows. QPEL's
+     * vertical support ends at my+18; my+20 also covers that copy and
+     * all C/SSE2/AVX2 loads. Clamp only as emulated_edge_mc() does. */
+    line = h->ref[index].parity + step * av_clip(my + 20, 0, height - 1);
+    row = reference_row(h, f, line);
+    if (step == 1 && !f->data->pic_structure && line > 0)
+        row = FFMAX(row, reference_row(h, f, line - 1));
+    return ff_cavs_await_progress(h, f, row);
+}
+
 static inline void mc_dir_part(AVSContext *h, AVFrame *pic, int parity,
                                int chroma_height,
-                               int list, uint8_t *dest_y,
+                               int ref_index, uint8_t *dest_y,
                                uint8_t *dest_cb, uint8_t *dest_cr,
                                int src_x_offset, int src_y_offset,
                                qpel_mc_func *qpix_op,
                                h264_chroma_mc_func chroma_op, cavs_vector *mv)
 {
-    if (!pic->data[0])
+    if (!pic || !pic->data[0])
         return;
 
     const int mx         = mv->x + src_x_offset * 8;
@@ -351,6 +402,9 @@ static inline void mc_dir_part(AVSContext *h, AVFrame *pic, int parity,
     const int pic_height = h->pic_structure ? 16 * h->mb_height
                                             :  8 * h->mb_height;
     int emu = 0;
+
+    if (await_reference(h, ref_index, full_my) < 0)
+        return;
 
     if (mx & 7)
         extra_width  -= 3;
@@ -418,7 +472,7 @@ static inline void mc_part_std(AVSContext *h, int chroma_height,
 
     if (mv->ref >= 0) {
         mc_dir_part(h, h->ref[mv->ref].f, h->ref[mv->ref].parity,
-                    chroma_height, 0,
+                    chroma_height, mv->ref,
                     dest_y, dest_cb, dest_cr, x_offset, y_offset,
                     qpix_op, chroma_op, mv);
 
@@ -429,7 +483,7 @@ static inline void mc_part_std(AVSContext *h, int chroma_height,
     mv += MV_BWD_OFFS;
     if (mv->ref >= 0) {
         mc_dir_part(h, h->ref[mv->ref].f, h->ref[mv->ref].parity,
-                    chroma_height, 1,
+                    chroma_height, mv->ref,
                     dest_y, dest_cb, dest_cr, x_offset, y_offset,
                     qpix_op, chroma_op, mv);
     }
@@ -689,6 +743,17 @@ int ff_cavs_next_mb(AVSContext *h)
     h->mbidx++;
     h->mbx++;
     if (h->mbx == h->mb_width) { // New mb line
+        /* Deblocking the following row can still modify this row's
+         * bottom edge. Hold one row back, except at a field's end. */
+        const int rows = h->mb_height >> !h->pic_structure;
+        /* B pictures are never references; only their final output needs
+         * a completion report. No dependent can use intermediate rows. */
+        if (h->cur.f->pict_type != AV_PICTURE_TYPE_B) {
+            if (h->field_mby + 1 == rows)
+                ff_progress_frame_report(&h->cur.pf, h->mby);
+            else if (h->field_mby)
+                ff_progress_frame_report(&h->cur.pf, h->mby - 1);
+        }
         h->flags = B_AVAIL | C_AVAIL;
         /* clear left pred_modes */
         h->pred_mode_Y[3] = h->pred_mode_Y[6] = NOT_AVAIL;
@@ -762,19 +827,13 @@ int ff_cavs_init_top_lines(AVSContext *h)
     h->top_border_u = av_calloc(h->mb_width,  10);
     h->top_border_v = av_calloc(h->mb_width,  10);
 
-    /* alloc space for co-located MVs and types */
-    h->col_mv        = av_calloc(h->mb_width * h->mb_height,
-                                 4 * sizeof(*h->col_mv));
-    h->col_type_base = av_mallocz(h->mb_width * h->mb_height);
-
     h->top_cbp         = av_mallocz(h->mb_width);
     h->top_mb_type     = av_mallocz(h->mb_width);
     h->top_c_pred_mode = av_mallocz(h->mb_width);
 
     if (!h->top_qp || !h->top_mv[0] || !h->top_mv[1] || !h->top_pred_Y ||
         !h->top_cbp || !h->top_c_pred_mode || !h->top_mb_type ||
-        !h->top_border_y || !h->top_border_u || !h->top_border_v ||
-        !h->col_mv || !h->col_type_base) {
+        !h->top_border_y || !h->top_border_u || !h->top_border_v) {
         av_freep(&h->top_qp);
         av_freep(&h->top_cbp);
         av_freep(&h->top_c_pred_mode);
@@ -785,8 +844,6 @@ int ff_cavs_init_top_lines(AVSContext *h)
         av_freep(&h->top_border_y);
         av_freep(&h->top_border_u);
         av_freep(&h->top_border_v);
-        av_freep(&h->col_mv);
-        av_freep(&h->col_type_base);
         return AVERROR(ENOMEM);
     }
     return 0;
@@ -810,12 +867,6 @@ av_cold int ff_cavs_init(AVCodecContext *avctx)
     h->avctx       = avctx;
     avctx->pix_fmt = AV_PIX_FMT_YUV420P;
 
-    h->cur.f    = av_frame_alloc();
-    h->DPB[0].f = av_frame_alloc();
-    h->DPB[1].f = av_frame_alloc();
-    if (!h->cur.f || !h->DPB[0].f || !h->DPB[1].f)
-        return AVERROR(ENOMEM);
-
     h->luma_scan[0]                     = 0;
     h->luma_scan[1]                     = 8;
     h->mv[7]                            = un_mv;
@@ -829,9 +880,11 @@ av_cold int ff_cavs_end(AVCodecContext *avctx)
 {
     AVSContext *h = avctx->priv_data;
 
-    av_frame_free(&h->cur.f);
-    av_frame_free(&h->DPB[0].f);
-    av_frame_free(&h->DPB[1].f);
+    ff_cavs_frame_unref(&h->cur);
+    for (int i = 0; i < 2; i++) {
+        ff_cavs_frame_unref(&h->DPB[i]);
+        ff_cavs_frame_unref(&h->next_dpb[i]);
+    }
 
     av_freep(&h->top_qp);
     av_freep(&h->top_cbp);
@@ -843,8 +896,6 @@ av_cold int ff_cavs_end(AVCodecContext *avctx)
     av_freep(&h->top_border_y);
     av_freep(&h->top_border_u);
     av_freep(&h->top_border_v);
-    av_freep(&h->col_mv);
-    av_freep(&h->col_type_base);
     av_freep(&h->edge_emu_buffer);
     av_freep(&h->deemulated_buf);
     h->deemulated_buf_size = 0;

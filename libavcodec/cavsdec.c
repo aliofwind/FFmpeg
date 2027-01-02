@@ -43,6 +43,69 @@
 #include "mpeg12data.h"
 #include "put_bits.h"
 #include "startcode.h"
+#include "thread.h"
+
+void ff_cavs_frame_unref(AVSFrame *f)
+{
+    ff_progress_frame_unref(&f->pf);
+    av_refstruct_unref(&f->data);
+    f->poc = 0;
+}
+
+void ff_cavs_frame_replace(AVSFrame *dst, const AVSFrame *src)
+{
+    ff_progress_frame_replace(&dst->pf, &src->pf);
+    av_refstruct_replace(&dst->data, src->data);
+    dst->poc = src->poc;
+}
+
+static int await_picture(const AVSFrame *f)
+{
+    if (!f->f)
+        return 0;
+    ff_progress_frame_await(&f->pf, INT_MAX);
+    return atomic_load_explicit(&f->data->error, memory_order_acquire);
+}
+
+static void prepare_next_dpb(AVSContext *h)
+{
+    if (h->cur.f->pict_type != AV_PICTURE_TYPE_B) {
+        ff_cavs_frame_replace(&h->next_dpb[0], &h->cur);
+        ff_cavs_frame_replace(&h->next_dpb[1], &h->DPB[0]);
+    }
+}
+
+static int cavs_update_thread_context(AVCodecContext *dst, const AVCodecContext *src)
+{
+    AVSContext *h = dst->priv_data;
+    const AVSContext *s = src->priv_data;
+
+    if (h == s)
+        return 0;
+    /* Only setup-owned scalars and references cross worker boundaries.
+     * In particular, AEC.gb, predictors and edge buffers remain private. */
+#define COPY(field) h->field = s->field
+    COPY(profile);
+    COPY(level);
+    COPY(aspect_ratio);
+    COPY(width);
+    COPY(height);
+    COPY(mb_width);
+    COPY(mb_height);
+    COPY(low_delay);
+    COPY(progressive_seq);
+    COPY(stream_revision);
+    COPY(got_keyframe);
+#undef COPY
+    for (int i = 0; i < 2; i++) {
+        ff_cavs_frame_replace(&h->DPB[i], &s->next_dpb[i]);
+        ff_cavs_frame_replace(&h->next_dpb[i], &s->next_dpb[i]);
+    }
+    if (h->mb_width && !h->top_qp)
+        return ff_cavs_init_top_lines(h);
+    return 0;
+}
+
 
 static const uint8_t mv_scan[4] = {
     MV_FWD_X0, MV_FWD_X1,
@@ -1454,6 +1517,11 @@ static int decode_mb_b(AVSContext *h, enum cavs_mb mb_type)
     int col = h->mbidx - (h->b_field_enhanced && h->field ?
                           h->mb_width * h->mb_height / 2 : 0);
 
+    /* Direct and sub-direct must not inspect the future anchor's
+     * co-located types/MVs before its own coding row is ready. */
+    if ((mb_type == B_SKIP || mb_type == B_DIRECT) &&
+        ff_cavs_await_progress(h, &h->DPB[0], col / h->mb_width) < 0)
+        return AVERROR_INVALIDDATA;
     ff_cavs_init_mb(h);
     set_inter_mb_ctx(h, mb_type, mb_type == B_SKIP);
 
@@ -1509,6 +1577,8 @@ static int decode_mb_b(AVSContext *h, enum cavs_mb mb_type)
         for (block = 0; block < 4; block++) {
             switch (sub_type[block]) {
             case B_SUB_DIRECT:
+                if (ff_cavs_await_progress(h, &h->DPB[0], col / h->mb_width) < 0)
+                    return AVERROR_INVALIDDATA;
                 if (!h->col_type_base[col]) {
                     /* intra MB at co-location, do in-plane prediction */
                     if(flags==0) {
@@ -1693,6 +1763,13 @@ static inline int decode_slice_header(AVSContext *h, GetBitContext *gb)
         return AVERROR_INVALIDDATA;
     }
 
+    /* A backward/repeated slice could overwrite rows already published
+     * to later pictures; a forward jump would publish missing pixels. */
+    if (mby != h->mby) {
+        av_log(h->avctx, AV_LOG_ERROR, "Non-contiguous slice row %d, expected %d\n",
+               mby, h->mby);
+        return AVERROR_INVALIDDATA;
+    }
     h->mby   = mby;
     h->mbidx = h->mby * h->mb_width;
     /* the second field's first slice jumps to MbHeight / 2 (clause 3.24) */
@@ -1795,9 +1872,10 @@ static int set_ref_list(AVSContext *h)
     const int poc1 = h->DPB[1].poc;
     int nref;
 
-#define SET_REF(idx, frame, par, distance)      \
+#define SET_REF(idx, pic, par, distance)        \
     do {                                        \
-        h->ref[idx].f      = (frame);           \
+        h->ref[idx].f      = (pic)->f;          \
+        h->ref[idx].frame  = (pic);             \
         h->ref[idx].parity = (par);             \
         h->dist[idx]       = (distance) & 511;  \
     } while (0)
@@ -1806,38 +1884,38 @@ static int set_ref_list(AVSContext *h)
 
     if (h->pic_structure) {
         /* figures 15 and 18: whole frames, most recent first */
-        SET_REF(0, h->DPB[0].f, 0, b ? poc0 - poc : poc - poc0);
+        SET_REF(0, &h->DPB[0], 0, b ? poc0 - poc : poc - poc0);
         for (int i = 1; i < FF_ARRAY_ELEMS(h->ref); i++)
-            SET_REF(i, h->DPB[1].f, 0, poc - poc1);
+            SET_REF(i, &h->DPB[1], 0, poc - poc1);
         /* figure 18: a B frame codes no reference index */
         h->ref_base[0] = b;
         nref = 1;
     } else if (h->cur.f->pict_type == AV_PICTURE_TYPE_I) {
         /* figure 14: the second field references its own first field */
         for (int i = 0; i < FF_ARRAY_ELEMS(h->ref); i++)
-            SET_REF(i, h->cur.f, f1, 1);
+            SET_REF(i, &h->cur, f1, 1);
         nref = 1;
     } else if (!b) {
         if (!h->field) {
             /* figure 16: the four fields of the two previous frames */
-            SET_REF(0, h->DPB[0].f, f2, poc - poc0 - 1);
-            SET_REF(1, h->DPB[0].f, f1, poc - poc0);
-            SET_REF(2, h->DPB[1].f, f2, poc - poc1 - 1);
-            SET_REF(3, h->DPB[1].f, f1, poc - poc1);
+            SET_REF(0, &h->DPB[0], f2, poc - poc0 - 1);
+            SET_REF(1, &h->DPB[0], f1, poc - poc0);
+            SET_REF(2, &h->DPB[1], f2, poc - poc1 - 1);
+            SET_REF(3, &h->DPB[1], f1, poc - poc1);
         } else {
             /* figure 17: this picture's first field, then the three before */
-            SET_REF(0, h->cur.f,    f1, 1);
-            SET_REF(1, h->DPB[0].f, f2, poc - poc0);
-            SET_REF(2, h->DPB[0].f, f1, poc - poc0 + 1);
-            SET_REF(3, h->DPB[1].f, f2, poc - poc1);
+            SET_REF(0, &h->cur,    f1, 1);
+            SET_REF(1, &h->DPB[0], f2, poc - poc0);
+            SET_REF(2, &h->DPB[0], f1, poc - poc0 + 1);
+            SET_REF(3, &h->DPB[1], f2, poc - poc1);
         }
         nref = 4;
     } else {
         /* figures 19 and 20: two backward and two forward fields */
-        SET_REF(0, h->DPB[0].f, f1, poc0     - poc - h->field);
-        SET_REF(1, h->DPB[0].f, f2, poc0 + 1 - poc - h->field);
-        SET_REF(2, h->DPB[1].f, f2, poc + h->field - poc1 - 1);
-        SET_REF(3, h->DPB[1].f, f1, poc + h->field - poc1);
+        SET_REF(0, &h->DPB[0], f1, poc0     - poc - h->field);
+        SET_REF(1, &h->DPB[0], f2, poc0 + 1 - poc - h->field);
+        SET_REF(2, &h->DPB[1], f2, poc + h->field - poc1 - 1);
+        SET_REF(3, &h->DPB[1], f1, poc + h->field - poc1);
         h->ref_base[0] = 2;
         nref = 2;
     }
@@ -1978,7 +2056,10 @@ static int decode_pic(AVSContext *h)
         return AVERROR_INVALIDDATA;
     }
 
-    av_frame_unref(h->cur.f);
+    ff_cavs_frame_unref(&h->cur);
+    ret = ff_progress_frame_alloc(h->avctx, &h->cur.pf);
+    if (ret < 0)
+        return ret;
 
     skip_bits(&h->gb, 16);//bbv_delay
     if (h->profile == AV_PROFILE_CAVS_BROADCASTING)
@@ -1990,8 +2071,8 @@ static int decode_pic(AVSContext *h)
             return AVERROR_INVALIDDATA;
         }
         /* make sure we have the reference frames we need */
-        if (!h->DPB[0].f->data[0] ||
-           (!h->DPB[1].f->data[0] && h->cur.f->pict_type == AV_PICTURE_TYPE_B))
+        if (!h->DPB[0].f ||
+           (!h->DPB[1].f && h->cur.f->pict_type == AV_PICTURE_TYPE_B))
             return AVERROR_INVALIDDATA;
     } else {
         h->cur.f->pict_type = AV_PICTURE_TYPE_I;
@@ -2014,7 +2095,7 @@ static int decode_pic(AVSContext *h)
     if (get_bits_left(&h->gb) < 23)
         return AVERROR_INVALIDDATA;
 
-    ret = ff_get_buffer(h->avctx, h->cur.f, h->cur.f->pict_type == AV_PICTURE_TYPE_B ?
+    ret = ff_thread_get_buffer(h->avctx, h->cur.f, h->cur.f->pict_type == AV_PICTURE_TYPE_B ?
                         0 : AV_GET_BUFFER_FLAG_REF);
     if (ret < 0)
         return ret;
@@ -2118,6 +2199,24 @@ static int decode_pic(AVSContext *h)
     if ((ret = set_ref_list(h)) < 0)
         return ret;
 
+    {
+        const size_t mbs = (size_t)h->mb_width * h->mb_height;
+        AVSPictureData *col;
+        h->cur.data = av_refstruct_allocz(sizeof(*h->cur.data) +
+                                         mbs * (4 * sizeof(cavs_vector) + 1));
+        if (!h->cur.data)
+            return AVERROR(ENOMEM);
+        atomic_init(&h->cur.data->error, 0);
+        h->cur.data->pic_structure = h->pic_structure;
+        h->cur.data->top_field_first = h->top_field_first;
+        col = h->cur.f->pict_type == AV_PICTURE_TYPE_B ? h->DPB[0].data
+                                                       : h->cur.data;
+        h->col_mv = col->mv;
+        h->col_type_base = (uint8_t *)(col->mv + 4 * mbs);
+    }
+    prepare_next_dpb(h);
+    ff_thread_finish_setup(h->avctx);
+
     field = h->field;
     ret   = 0;
     h->aec.gb = NULL;   /* started by the first slice header */
@@ -2156,14 +2255,22 @@ static int decode_pic(AVSContext *h)
                 ff_cavs_aec_decode_stuffing_bit(&h->aec))
                 aec_end_of_slice(h);
         }
+        if (h->decode_error < 0)
+            ret = h->decode_error;
         if (ret < 0)
             break;
     } while (ff_cavs_next_mb(h));
-    if (ret >= 0 && h->cur.f->pict_type != AV_PICTURE_TYPE_B) {
-        av_frame_unref(h->DPB[1].f);
-        FFSWAP(AVSFrame, h->cur, h->DPB[1]);
-        FFSWAP(AVSFrame, h->DPB[0], h->DPB[1]);
-    }
+    /* A reference may fail later than the last row this picture needed.
+     * Propagate that failure before committing any dependent output. */
+    if (ret >= 0 && h->cur.f->pict_type != AV_PICTURE_TYPE_I)
+        for (int i = 0; i < 2; i++)
+            if ((h->used_dpb & (1U << i)) && await_picture(&h->DPB[i]) < 0)
+                ret = AVERROR_INVALIDDATA;
+    atomic_store_explicit(&h->cur.data->error, ret < 0 ? ret : 0,
+                          memory_order_release);
+    /* Failure must wake every dependent, too. No pixels are read after a
+     * failed await, and failed pictures are never returned as output. */
+    ff_progress_frame_report(&h->cur.pf, INT_MAX);
     return ret;
 }
 
@@ -2418,6 +2525,11 @@ static av_cold void cavs_flush(AVCodecContext * avctx)
 {
     AVSContext *h = avctx->priv_data;
     h->got_keyframe = 0;
+    ff_cavs_frame_unref(&h->cur);
+    for (int i = 0; i < 2; i++) {
+        ff_cavs_frame_unref(&h->DPB[i]);
+        ff_cavs_frame_unref(&h->next_dpb[i]);
+    }
 }
 
 static int cavs_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
@@ -2433,14 +2545,32 @@ static int cavs_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
     int frame_start = 0;
 
     if (buf_size == 0) {
-        if (!h->low_delay && h->DPB[0].f->data[0]) {
-            *got_frame = 1;
-            av_frame_move_ref(rframe, h->DPB[0].f);
+        /* A terminal failed picture may already have been published in
+         * setup. Drain the last good anchor without outputting that failure. */
+        if (!h->low_delay) {
+            int i = 0;
+            while (i < 2 && h->DPB[i].f && await_picture(&h->DPB[i]) < 0)
+                i++;
+            if (i < 2 && h->DPB[i].f) {
+                ret = av_frame_ref(rframe, h->DPB[i].f);
+                if (ret < 0)
+                    return ret;
+                *got_frame = 1;
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            ff_cavs_frame_unref(&h->DPB[i]);
+            ff_cavs_frame_unref(&h->next_dpb[i]);
         }
         return 0;
     }
 
     h->stc = 0;
+    h->decode_error = 0;
+    h->used_dpb = 0;
+    h->awaited_row[0] = h->awaited_row[1] = -1;
+    for (int i = 0; i < 2; i++)
+        ff_cavs_frame_replace(&h->next_dpb[i], &h->DPB[i]);
 
     buf_ptr = buf;
     buf_end = buf + buf_size;
@@ -2462,8 +2592,10 @@ static int cavs_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
             break;
         case PIC_I_START_CODE:
             if (!h->got_keyframe) {
-                av_frame_unref(h->DPB[0].f);
-                av_frame_unref(h->DPB[1].f);
+                ff_cavs_frame_unref(&h->DPB[0]);
+                ff_cavs_frame_unref(&h->DPB[1]);
+                ff_cavs_frame_unref(&h->next_dpb[0]);
+                ff_cavs_frame_unref(&h->next_dpb[1]);
                 h->got_keyframe = 1;
             }
             av_fallthrough;
@@ -2485,20 +2617,32 @@ static int cavs_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
                 return ret;
             h->stc = stc;
             ret = decode_pic(h);
-            if (ret < 0)
+            if (ret < 0) {
+                /* Match the setup snapshot even without frame threads.
+                 * Otherwise serial decoding silently keeps the old anchor
+                 * while a successor worker has already seen the failure. */
+                for (int i = 0; i < 2; i++)
+                    ff_cavs_frame_replace(&h->DPB[i], &h->next_dpb[i]);
                 return ret;
-            *got_frame = 1;
-            if (h->cur.f->pict_type != AV_PICTURE_TYPE_B) {
-                if (h->DPB[!h->low_delay].f->data[0]) {
-                    if ((ret = av_frame_ref(rframe, h->DPB[!h->low_delay].f)) < 0)
-                        return ret;
-                } else {
-                    *got_frame = 0;
-                }
-            } else {
-                av_frame_move_ref(rframe, h->cur.f);
             }
-            break;
+            {
+                AVSFrame *out = &h->cur;
+                ret = 0;
+                if (h->cur.f->pict_type != AV_PICTURE_TYPE_B && !h->low_delay)
+                    out = &h->DPB[0];
+                if (out->f && await_picture(out) >= 0) {
+                    ret = av_frame_ref(rframe, out->f);
+                    if (ret >= 0)
+                        *got_frame = 1;
+                }
+                for (int i = 0; i < 2; i++)
+                    ff_cavs_frame_replace(&h->DPB[i], &h->next_dpb[i]);
+                if (ret < 0)
+                    return ret;
+            }
+            /* Frame threading, like the parser, requires one picture per
+             * packet. Do not mutate setup state while a successor reads it. */
+            return buf_size;
         case EXT_START_CODE:
             //mpeg_decode_extension(avctx, buf_ptr, input_size);
             break;
@@ -2521,8 +2665,10 @@ const FFCodec ff_cavs_decoder = {
     .init           = ff_cavs_init,
     .close          = ff_cavs_end,
     FF_CODEC_DECODE_CB(cavs_decode_frame),
-    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
+                      AV_CODEC_CAP_FRAME_THREADS,
     .flush          = cavs_flush,
     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_cavs_profiles),
-    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
+    .update_thread_context = cavs_update_thread_context,
+    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP | FF_CODEC_CAP_USES_PROGRESSFRAMES,
 };
