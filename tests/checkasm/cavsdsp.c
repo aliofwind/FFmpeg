@@ -84,31 +84,42 @@ static void check_cavs_qpeldsp(void)
 
             for (unsigned dxy = 0; dxy < 16; ++dxy) {
                 if (check_func(func_tab[j][dxy], "%s[%u][%u]", tests[i].name, j, dxy)) {
-                    // Don't always use output that is 16-aligned.
-                    size_t dst_offset = (rnd() % (MAX_BLOCK_SIZE / blocksize)) * blocksize;
-                    ptrdiff_t stride  = (rnd() % (MAX_STRIDE / blocksize) + 1) * blocksize;
-                    size_t src_offset = 2 + 2 * stride + rnd() % MAX_BLOCK_SIZE;
-                    const uint8_t *src0 = srcbuf0 + src_offset, *src1 = srcbuf1 + src_offset;
-                    uint8_t *dst0 = dstbuf0 + dst_offset, *dst1 = dstbuf1 + dst_offset;
+                    for (int iter = 0; iter < 32; iter++) {
+                        // Don't always use output that is 16-aligned.
+                        size_t dst_offset = (rnd() % (MAX_BLOCK_SIZE / blocksize)) * blocksize;
+                        ptrdiff_t stride  = (rnd() % (MAX_STRIDE / blocksize) + 1) * blocksize;
+                        size_t src_offset = 2 + 2 * stride + rnd() % MAX_BLOCK_SIZE;
+                        const uint8_t *src0 = srcbuf0 + src_offset, *src1 = srcbuf1 + src_offset;
+                        uint8_t *dst0 = dstbuf0 + dst_offset, *dst1 = dstbuf1 + dst_offset;
 
-                    if (rnd() & 1) {
-                        // Flip stride.
-                        dst1  += (blocksize - 1) * stride;
-                        dst0  += (blocksize - 1) * stride;
-                        // We need two lines above src and three lines below the block,
-                        // hence blocksize * stride.
-                        src0  += blocksize * stride;
-                        src1  += blocksize * stride;
-                        stride = -stride;
+                        if (rnd() & 1) {
+                            // Flip stride.
+                            dst1  += (blocksize - 1) * stride;
+                            dst0  += (blocksize - 1) * stride;
+                            // We need two lines above src and three lines below the block,
+                            // hence blocksize * stride.
+                            src0  += blocksize * stride;
+                            src1  += blocksize * stride;
+                            stride = -stride;
+                        }
+
+                        randomize_buffers(srcbuf0, srcbuf1);
+                        randomize_buffers(dstbuf0, dstbuf1);
+                        if (iter < 4) {
+                            for (int k = 0; k < sizeof(srcbuf0); k++) {
+                                uint8_t value = iter == 0 ? 0 : iter == 1 ? 255 :
+                                                iter == 2 ? (k & 1 ? 255 : 0) :
+                                                (k % 13 == 0 ? 255 : 0);
+                                srcbuf0[k] = srcbuf1[k] = value;
+                            }
+                        }
+                        call_ref(dst0, src0, stride);
+                        call_new(dst1, src1, stride);
+                        if (memcmp(srcbuf0, srcbuf1, sizeof(srcbuf0)) || memcmp(dstbuf0, dstbuf1, sizeof(dstbuf0)))
+                            fail();
+                        if (iter == 31)
+                            bench_new(dst0, src0, stride);
                     }
-
-                    randomize_buffers(srcbuf0, srcbuf1);
-                    randomize_buffers(dstbuf0, dstbuf1);
-                    call_ref(dst0, src0, stride);
-                    call_new(dst1, src1, stride);
-                    if (memcmp(srcbuf0, srcbuf1, sizeof(srcbuf0)) || memcmp(dstbuf0, dstbuf1, sizeof(dstbuf0)))
-                        fail();
-                    bench_new(dst0, src0, stride);
                 }
             }
         }
@@ -150,10 +161,129 @@ static void check_cavs_idct8_add(void)
     }
 }
 
+static void check_cavs_filter(void)
+{
+    CAVSDSPContext c;
+    DECLARE_ALIGNED(32, uint8_t, ref)[64 * 32];
+    DECLARE_ALIGNED(32, uint8_t, out)[64 * 32];
+    static const char *const names[] = { "lv", "lh", "cv", "ch" };
+    size_t offsets[] = { offsetof(CAVSDSPContext, cavs_filter_lv),
+                         offsetof(CAVSDSPContext, cavs_filter_lh),
+                         offsetof(CAVSDSPContext, cavs_filter_cv),
+                         offsetof(CAVSDSPContext, cavs_filter_ch) };
+    declare_func(void, uint8_t *, ptrdiff_t, int, int, int, int, int);
+    ff_cavsdsp_init(&c);
+    for (int type = 0; type < 4; type++) {
+        void (*fn)(uint8_t *, ptrdiff_t, int, int, int, int, int) =
+            *(void (**)(uint8_t *, ptrdiff_t, int, int, int, int, int))((char *)&c + offsets[type]);
+        if (check_func(fn, "cavs_filter_%s", names[type])) {
+            for (int iter = 0; iter < 512; iter++) {
+                ptrdiff_t stride = iter & 1 ? -64 : 64;
+                int origin = (stride > 0 ? 5 : 25) * 64 + 8;
+                int alpha = rnd() % 65, beta = rnd() % 28;
+                int tc = rnd() % 10, bs1 = (iter / 3) % 3, bs2 = iter % 3;
+                for (int i = 0; i < sizeof(ref); i++) {
+                    int v = iter % 4 == 0 ? rnd() :
+                            iter % 4 == 1 ? 120 + rnd() % 16 :
+                            iter % 4 == 2 ? rnd() % 8 : 248 + rnd() % 8;
+                    ref[i] = out[i] = v;
+                }
+                call_ref(ref + origin, stride, alpha, beta, tc, bs1, bs2);
+                call_new(out + origin, stride, alpha, beta, tc, bs1, bs2);
+                if (memcmp(ref, out, sizeof(ref)))
+                    fail();
+            }
+            bench_new(out + 5 * 64 + 8, 64, 32, 16, 4, 1, 1);
+        }
+    }
+}
+
+static void check_cavs_pred(void)
+{
+    CAVSDSPContext c;
+    uint8_t top[18], left[18];
+    DECLARE_ALIGNED(32, uint8_t, ref)[16 * 8];
+    DECLARE_ALIGNED(32, uint8_t, out)[16 * 8];
+    declare_func(void, uint8_t *, uint8_t *, uint8_t *, ptrdiff_t);
+    ff_cavsdsp_init(&c);
+    for (int plane = 0; plane < 2; plane++) {
+        for (int mode = 0; mode < (plane ? 7 : 8); mode++) {
+            cavs_intra_pred_func fn = plane ? c.intra_pred_c[mode] : c.intra_pred_l[mode];
+            if (check_func(fn, "cavs_pred_%c_%d", plane ? 'c' : 'l', mode)) {
+                for (int iter = 0; iter < 256; iter++) {
+                    ptrdiff_t stride = iter & 1 ? -16 : 16;
+                    int offset = (stride < 0 ? 7 * 16 : 0) + (iter & 2 ? 8 : 0);
+                    for (int i = 0; i < 18; i++) {
+                        top[i] = iter % 4 == 0 ? 0 : iter % 4 == 1 ? 255 : rnd();
+                        left[i] = iter % 4 == 0 ? 255 : iter % 4 == 1 ? 0 : rnd();
+                    }
+                    randomize_buffers(ref, out);
+                    call_ref(ref + offset, top, left, stride);
+                    call_new(out + offset, top, left, stride);
+                    if (memcmp(ref, out, sizeof(ref)))
+                        fail();
+                }
+                bench_new(out, top, left, 16);
+            }
+        }
+    }
+}
+
+static void check_cavs_dequant(void)
+{
+    CAVSDSPContext c;
+    DECLARE_ALIGNED(32, int16_t, ref)[64];
+    DECLARE_ALIGNED(32, int16_t, out)[64];
+    int16_t level[65];
+    uint8_t run[65], scan[64], weight[64];
+    declare_func(int, int16_t *, const int16_t *, const uint8_t *,
+                 const uint8_t *, const uint8_t *, int, int, int);
+    ff_cavsdsp_init(&c);
+    for (int weighted = 0; weighted < 2; weighted++) {
+      if (check_func(c.dequant, "cavs_dequant_%s", weighted ? "weighted" : "plain")) {
+        for (int iter = 0; iter < 4096; iter++) {
+            int count = iter % 66, mul = 32768 + rnd() % 32768, shift = 7 + rnd() % 8;
+            const uint8_t *w = weighted ? weight : NULL;
+            int ret_ref, ret_new;
+            for (int i = 0; i < 64; i++) {
+                scan[i] = i;
+                weight[i] = rnd();
+                ref[i] = out[i] = rnd();
+            }
+            for (int i = 63; i > 0; i--) {
+                int j = rnd() % (i + 1);
+                FFSWAP(uint8_t, scan[i], scan[j]);
+            }
+            for (int i = 0; i < 65; i++) {
+                level[i] = rnd();
+                run[i] = 1;
+            }
+            if (iter % 8 == 0 && count)
+                run[rnd() % count] = 65;
+            ret_ref = call_ref(ref, level, run, scan, w, mul, shift, count);
+            ret_new = call_new(out, level, run, scan, w, mul, shift, count);
+            if (ret_ref != ret_new || memcmp(ref, out, sizeof(ref)))
+                fail();
+        }
+        for (int i = 0; i < 64; i++) {
+            scan[i] = i;
+            run[i] = 1;
+        }
+        bench_new(out, level, run, scan, weighted ? weight : NULL, 60000, 10, 64);
+      }
+    }
+}
+
 void checkasm_check_cavsdsp(void)
 {
     check_cavs_qpeldsp();
     report("qpeldsp");
     check_cavs_idct8_add();
     report("idct8");
+    check_cavs_filter();
+    report("deblock");
+    check_cavs_pred();
+    report("intra");
+    check_cavs_dequant();
+    report("dequant");
 }

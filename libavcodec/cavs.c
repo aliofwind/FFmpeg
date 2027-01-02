@@ -284,100 +284,7 @@ void ff_cavs_load_intra_pred_chroma(AVSContext *h)
     }
 }
 
-static void intra_pred_vert(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int y;
-    uint64_t a = AV_RN64(&top[1]);
-    for (y = 0; y < 8; y++)
-        *((uint64_t *)(d + y * stride)) = a;
-}
 
-static void intra_pred_horiz(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int y;
-    uint64_t a;
-    for (y = 0; y < 8; y++) {
-        a = left[y + 1] * 0x0101010101010101ULL;
-        *((uint64_t *)(d + y * stride)) = a;
-    }
-}
-
-static void intra_pred_dc_128(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int y;
-    uint64_t a = 0x8080808080808080ULL;
-    for (y = 0; y < 8; y++)
-        *((uint64_t *)(d + y * stride)) = a;
-}
-
-static void intra_pred_plane(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int x, y, ia;
-    int ih = 0;
-    int iv = 0;
-    const uint8_t *cm = ff_crop_tab + MAX_NEG_CROP;
-
-    for (x = 0; x < 4; x++) {
-        ih += (x + 1) *  (top[5 + x] -  top[3 - x]);
-        iv += (x + 1) * (left[5 + x] - left[3 - x]);
-    }
-    ia = (top[8] + left[8]) << 4;
-    ih = (17 * ih + 16) >> 5;
-    iv = (17 * iv + 16) >> 5;
-    for (y = 0; y < 8; y++)
-        for (x = 0; x < 8; x++)
-            d[y * stride + x] = cm[(ia + (x - 3) * ih + (y - 3) * iv + 16) >> 5];
-}
-
-#define LOWPASS(ARRAY, INDEX)                                           \
-    ((ARRAY[(INDEX) - 1] + 2 * ARRAY[(INDEX)] + ARRAY[(INDEX) + 1] + 2) >> 2)
-
-static void intra_pred_lp(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int x, y;
-    for (y = 0; y < 8; y++)
-        for (x = 0; x < 8; x++)
-            d[y * stride + x] = (LOWPASS(top, x + 1) + LOWPASS(left, y + 1)) >> 1;
-}
-
-static void intra_pred_down_left(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int x, y;
-    for (y = 0; y < 8; y++)
-        for (x = 0; x < 8; x++)
-            d[y * stride + x] = (LOWPASS(top, x + y + 2) + LOWPASS(left, x + y + 2)) >> 1;
-}
-
-static void intra_pred_down_right(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int x, y;
-    for (y = 0; y < 8; y++)
-        for (x = 0; x < 8; x++)
-            if (x == y)
-                d[y * stride + x] = (left[1] + 2 * top[0] + top[1] + 2) >> 2;
-            else if (x > y)
-                d[y * stride + x] = LOWPASS(top, x - y);
-            else
-                d[y * stride + x] = LOWPASS(left, y - x);
-}
-
-static void intra_pred_lp_left(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int x, y;
-    for (y = 0; y < 8; y++)
-        for (x = 0; x < 8; x++)
-            d[y * stride + x] = LOWPASS(left, y + 1);
-}
-
-static void intra_pred_lp_top(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
-{
-    int x, y;
-    for (y = 0; y < 8; y++)
-        for (x = 0; x < 8; x++)
-            d[y * stride + x] = LOWPASS(top, x + 1);
-}
-
-#undef LOWPASS
 
 static inline void modify_pred(const int8_t *mod_table, int *mode)
 {
@@ -911,21 +818,6 @@ av_cold int ff_cavs_init(AVCodecContext *avctx)
 
     h->luma_scan[0]                     = 0;
     h->luma_scan[1]                     = 8;
-    h->intra_pred_l[INTRA_L_VERT]       = intra_pred_vert;
-    h->intra_pred_l[INTRA_L_HORIZ]      = intra_pred_horiz;
-    h->intra_pred_l[INTRA_L_LP]         = intra_pred_lp;
-    h->intra_pred_l[INTRA_L_DOWN_LEFT]  = intra_pred_down_left;
-    h->intra_pred_l[INTRA_L_DOWN_RIGHT] = intra_pred_down_right;
-    h->intra_pred_l[INTRA_L_LP_LEFT]    = intra_pred_lp_left;
-    h->intra_pred_l[INTRA_L_LP_TOP]     = intra_pred_lp_top;
-    h->intra_pred_l[INTRA_L_DC_128]     = intra_pred_dc_128;
-    h->intra_pred_c[INTRA_C_LP]         = intra_pred_lp;
-    h->intra_pred_c[INTRA_C_HORIZ]      = intra_pred_horiz;
-    h->intra_pred_c[INTRA_C_VERT]       = intra_pred_vert;
-    h->intra_pred_c[INTRA_C_PLANE]      = intra_pred_plane;
-    h->intra_pred_c[INTRA_C_LP_LEFT]    = intra_pred_lp_left;
-    h->intra_pred_c[INTRA_C_LP_TOP]     = intra_pred_lp_top;
-    h->intra_pred_c[INTRA_C_DC_128]     = intra_pred_dc_128;
     h->mv[7]                            = un_mv;
     h->mv[19]                           = un_mv;
     for (int i = 0; i < FF_ARRAY_ELEMS(h->direct_den); i++)

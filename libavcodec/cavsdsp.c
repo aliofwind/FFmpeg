@@ -26,6 +26,8 @@
 #include "mathops.h"
 #include "cavsdsp.h"
 #include "libavutil/common.h"
+#include "libavutil/error.h"
+#include "libavutil/intreadwrite.h"
 
 /*****************************************************************************
  *
@@ -548,6 +550,122 @@ CAVS_MC(avg_, 16)
 #define put_cavs_qpel16_mc00_c ff_put_pixels16x16_c
 #define avg_cavs_qpel16_mc00_c ff_avg_pixels16x16_c
 
+static void intra_pred_vert(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int y;
+    uint64_t a = AV_RN64(&top[1]);
+    for (y = 0; y < 8; y++)
+        *((uint64_t *)(d + y * stride)) = a;
+}
+
+static void intra_pred_horiz(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int y;
+    uint64_t a;
+    for (y = 0; y < 8; y++) {
+        a = left[y + 1] * 0x0101010101010101ULL;
+        *((uint64_t *)(d + y * stride)) = a;
+    }
+}
+
+static void intra_pred_dc_128(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int y;
+    uint64_t a = 0x8080808080808080ULL;
+    for (y = 0; y < 8; y++)
+        *((uint64_t *)(d + y * stride)) = a;
+}
+
+static void intra_pred_plane(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int x, y, ia;
+    int ih = 0;
+    int iv = 0;
+    const uint8_t *cm = ff_crop_tab + MAX_NEG_CROP;
+
+    for (x = 0; x < 4; x++) {
+        ih += (x + 1) *  (top[5 + x] -  top[3 - x]);
+        iv += (x + 1) * (left[5 + x] - left[3 - x]);
+    }
+    ia = (top[8] + left[8]) << 4;
+    ih = (17 * ih + 16) >> 5;
+    iv = (17 * iv + 16) >> 5;
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 8; x++)
+            d[y * stride + x] = cm[(ia + (x - 3) * ih + (y - 3) * iv + 16) >> 5];
+}
+
+#define LOWPASS(ARRAY, INDEX)                                           \
+    ((ARRAY[(INDEX) - 1] + 2 * ARRAY[(INDEX)] + ARRAY[(INDEX) + 1] + 2) >> 2)
+
+static void intra_pred_lp(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int x, y;
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 8; x++)
+            d[y * stride + x] = (LOWPASS(top, x + 1) + LOWPASS(left, y + 1)) >> 1;
+}
+
+static void intra_pred_down_left(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int x, y;
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 8; x++)
+            d[y * stride + x] = (LOWPASS(top, x + y + 2) + LOWPASS(left, x + y + 2)) >> 1;
+}
+
+static void intra_pred_down_right(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int x, y;
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 8; x++)
+            if (x == y)
+                d[y * stride + x] = (left[1] + 2 * top[0] + top[1] + 2) >> 2;
+            else if (x > y)
+                d[y * stride + x] = LOWPASS(top, x - y);
+            else
+                d[y * stride + x] = LOWPASS(left, y - x);
+}
+
+static void intra_pred_lp_left(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int x, y;
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 8; x++)
+            d[y * stride + x] = LOWPASS(left, y + 1);
+}
+
+static void intra_pred_lp_top(uint8_t *d, uint8_t *top, uint8_t *left, ptrdiff_t stride)
+{
+    int x, y;
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 8; x++)
+            d[y * stride + x] = LOWPASS(top, x + 1);
+}
+
+#undef LOWPASS
+
+int ff_cavs_dequant_c(int16_t *dst, const int16_t *level,
+                          const uint8_t *run, const uint8_t *scan,
+                          const uint8_t *weight, int mul, int shift, int count)
+{
+    int pos = -1;
+    const int round = 1 << (shift - 1);
+
+    while (--count >= 0) {
+        pos += run[count];
+        if ((unsigned)pos > 63)
+            return AVERROR_INVALIDDATA;
+        if (weight) {
+            int64_t c = level[count] * weight[scan[pos]] >> 3;
+            dst[scan[pos]] = ((c * mul >> 4) + round) >> shift;
+        } else {
+            dst[scan[pos]] = (level[count] * mul + round) >> shift;
+        }
+    }
+    return 0;
+}
+
 av_cold void ff_cavsdsp_init(CAVSDSPContext* c)
 {
 #define dspfunc(PFX, IDX, NUM) \
@@ -577,8 +695,28 @@ av_cold void ff_cavsdsp_init(CAVSDSPContext* c)
     c->cavs_filter_ch = cavs_filter_ch_c;
     c->cavs_idct8_add = cavs_idct8_add_c;
     c->idct_perm = FF_IDCT_PERM_NONE;
+    c->dequant = ff_cavs_dequant_c;
+    c->intra_pred_l[INTRA_L_VERT]       = intra_pred_vert;
+    c->intra_pred_l[INTRA_L_HORIZ]      = intra_pred_horiz;
+    c->intra_pred_l[INTRA_L_LP]         = intra_pred_lp;
+    c->intra_pred_l[INTRA_L_DOWN_LEFT]  = intra_pred_down_left;
+    c->intra_pred_l[INTRA_L_DOWN_RIGHT] = intra_pred_down_right;
+    c->intra_pred_l[INTRA_L_LP_LEFT]    = intra_pred_lp_left;
+    c->intra_pred_l[INTRA_L_LP_TOP]     = intra_pred_lp_top;
+    c->intra_pred_l[INTRA_L_DC_128]     = intra_pred_dc_128;
+    c->intra_pred_c[INTRA_C_LP]         = intra_pred_lp;
+    c->intra_pred_c[INTRA_C_HORIZ]      = intra_pred_horiz;
+    c->intra_pred_c[INTRA_C_VERT]       = intra_pred_vert;
+    c->intra_pred_c[INTRA_C_PLANE]      = intra_pred_plane;
+    c->intra_pred_c[INTRA_C_LP_LEFT]    = intra_pred_lp_left;
+    c->intra_pred_c[INTRA_C_LP_TOP]     = intra_pred_lp_top;
+    c->intra_pred_c[INTRA_C_DC_128]     = intra_pred_dc_128;
+
 
 #if ARCH_X86 && HAVE_X86ASM
     ff_cavsdsp_init_x86(c);
+#endif
+#if ARCH_X86
+    ff_cavsdsp_init_simd(c);
 #endif
 }

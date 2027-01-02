@@ -585,50 +585,18 @@ static inline int get_ue_code(GetBitContext *gb, int order)
     return ret;
 }
 
-/**
- * Inverse scan and dequantize the level/run pairs of one block into dst.
- * @param weighted scale by WeightingQuantMatrix8x8 as well; a constant in
- *                 both callers, so each gets its own loop
- */
-static av_always_inline int dequant_internal(AVSContext *h, int16_t *level_buf,
-                                            uint8_t *run_buf, int16_t *dst,
-                                            int mul, int shift, int coeff_num,
-                                            int weighted)
-{
-    int round = 1 << (shift - 1);
-    int pos = -1;
-    const uint8_t *scantab = h->scantable;
-
-    /* inverse scan and dequantization */
-    while (--coeff_num >= 0) {
-        pos += run_buf[coeff_num];
-        if (pos > 63) {
-            av_log(h->avctx, AV_LOG_ERROR,
-                   "position out of block bounds at pic %d MB(%d,%d)\n",
-                   h->cur.poc, h->mbx, h->mby);
-            return AVERROR_INVALIDDATA;
-        }
-        if (weighted) {
-            /* scale by WeightingQuantMatrix8x8 first (9.6.2); c * mul
-             * exceeds 32 bits even for conformant coefficients
-             */
-            int64_t c = level_buf[coeff_num] * h->wq_matrix[scantab[pos]] >> 3;
-            dst[scantab[pos]] = ((c * mul >> 4) + round) >> shift;
-        } else {
-            dst[scantab[pos]] = (level_buf[coeff_num] * mul + round) >> shift;
-        }
-    }
-    return 0;
-}
-
+/* Inverse scan and dequantization retain the sparse run/level layout. */
 static inline int dequant(AVSContext *h, int16_t *level_buf, uint8_t *run_buf,
                           int16_t *dst, int mul, int shift, int coeff_num)
 {
-    if (h->weighting_quant)
-        return dequant_internal(h, level_buf, run_buf, dst, mul, shift,
-                                coeff_num, 1);
-    return dequant_internal(h, level_buf, run_buf, dst, mul, shift,
-                            coeff_num, 0);
+    int ret = h->cdsp.dequant(dst, level_buf, run_buf, h->scantable,
+                             h->weighting_quant ? h->wq_matrix : NULL,
+                             mul, shift, coeff_num);
+    if (ret < 0)
+        av_log(h->avctx, AV_LOG_ERROR,
+               "position out of block bounds at pic %d MB(%d,%d)\n",
+               h->cur.poc, h->mbx, h->mby);
+    return ret;
 }
 
 /**
@@ -1300,7 +1268,7 @@ static int decode_mb_i(AVSContext *h, int cbp_code)
     for (block = 0; block < 4; block++) {
         d = h->cy + h->luma_scan[block];
         ff_cavs_load_intra_pred_luma(h, top, &left, block);
-        h->intra_pred_l[h->pred_mode_Y[scan3x3[block]]]
+        h->cdsp.intra_pred_l[h->pred_mode_Y[scan3x3[block]]]
             (d, top, left, h->l_stride);
         if (h->cbp & (1<<block)) {
             ret = decode_residual(h, intra_dec, 1, 0, h->qp, d, h->l_stride);
@@ -1311,9 +1279,9 @@ static int decode_mb_i(AVSContext *h, int cbp_code)
 
     /* chroma intra prediction */
     ff_cavs_load_intra_pred_chroma(h);
-    h->intra_pred_c[pred_mode_uv](h->cu, &h->top_border_u[h->mbx * 10],
+    h->cdsp.intra_pred_c[pred_mode_uv](h->cu, &h->top_border_u[h->mbx * 10],
                                   h->left_border_u, h->c_stride);
-    h->intra_pred_c[pred_mode_uv](h->cv, &h->top_border_v[h->mbx * 10],
+    h->cdsp.intra_pred_c[pred_mode_uv](h->cv, &h->top_border_v[h->mbx * 10],
                                   h->left_border_v, h->c_stride);
 
     ret = decode_residual_chroma(h);
